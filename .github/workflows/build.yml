@@ -1,0 +1,18 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '9.9.3' }
+      - run: unzip -q app_source.zip -d workspace
+      - run: gradle lintDebug testDebugUnitTest assembleDebug
+        working-directory: workspace/agent-android
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-debug
+          path: workspace/agent-android/app/build/outputs/apk/debug/app-debug.apk
