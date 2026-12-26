@@ -168,7 +168,7 @@ jobs:
           # setup-android installs command-line tools itself; only platform-tools is needed here.
           packages: platform-tools
 
-      - name: Install Android SDK 37 and Build Tools 36.0.0
+      - name: Install Android SDK 37.0 and Build Tools 36.0.0
         shell: bash
         run: |
           set -euo pipefail
@@ -184,10 +184,36 @@ jobs:
           yes | sdkmanager --sdk_root="${SDK_ROOT}" --licenses >/dev/null
           set -o pipefail
 
+          # Android 17 / API 37 is published by Google's SDK repository as
+          # platforms;android-37.0 (not platforms;android-37).
           sdkmanager --sdk_root="${SDK_ROOT}" --install \
             "platform-tools" \
-            "platforms;android-37" \
+            "platforms;android-37.0" \
             "build-tools;36.0.0"
+
+          PLATFORM_ROOT="${SDK_ROOT}/platforms"
+          VERSIONED_PLATFORM="${PLATFORM_ROOT}/android-37.0"
+          LEGACY_PLATFORM="${PLATFORM_ROOT}/android-37"
+
+          if [[ ! -f "${VERSIONED_PLATFORM}/android.jar" ]]; then
+            echo "ERROR: Android SDK Platform 37.0 was not installed correctly."
+            exit 1
+          fi
+
+          # AGP projects using compileSdk = 37 may look for platforms/android-37.
+          # Provide the compatibility alias expected by those SDK lookups.
+          if [[ -L "${LEGACY_PLATFORM}" && ! -e "${LEGACY_PLATFORM}" ]]; then
+            rm "${LEGACY_PLATFORM}"
+          fi
+          if [[ ! -e "${LEGACY_PLATFORM}" ]]; then
+            ln -s "android-37.0" "${LEGACY_PLATFORM}"
+          fi
+
+          if [[ ! -f "${LEGACY_PLATFORM}/android.jar" ]]; then
+            echo "ERROR: Android SDK API 37 compatibility path is missing android.jar."
+            exit 1
+          fi
+          echo "Android SDK API 37 installed; compatibility path android-37 is ready."
 
       - name: Set up Gradle 9.6.1
         uses: gradle/actions/setup-gradle@v4
@@ -200,7 +226,16 @@ jobs:
           set -euo pipefail
           java -version
           gradle --version
-          sdkmanager --list_installed | grep -E 'platforms;android-37|build-tools;36.0.0|platform-tools'
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [[ -z "${SDK_ROOT}" ]]; then
+            echo "ERROR: Android SDK path is unavailable during verification."
+            exit 1
+          fi
+          test -x "${SDK_ROOT}/platform-tools/adb"
+          test -f "${SDK_ROOT}/platforms/android-37.0/android.jar"
+          test -f "${SDK_ROOT}/platforms/android-37/android.jar"
+          test -f "${SDK_ROOT}/build-tools/36.0.0/aapt"
+          echo "Verified platform-tools, Android API 37.0, API 37 compatibility alias, and Build Tools 36.0.0."
 
       - name: Run lint, unit tests, and assemble debug APK
         shell: bash
