@@ -1,6 +1,7 @@
-name: Android APK Build
+name: Build Agent Kaftan Android APK
 
 on:
+  workflow_dispatch:
   push:
     paths:
       - 'app_source.zip'
@@ -9,24 +10,88 @@ on:
     paths:
       - 'app_source.zip'
       - '.github/workflows/build.yml'
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: android-apk-${{ github.ref }}
+  group: agent-kaftan-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build Agent Kaftan APK
+    name: Validate ZIP and build debug APK
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
-      - name: Checkout repository
+      - name: Check out repository
         uses: actions/checkout@v4
+
+      # The project is intentionally uploaded as a ZIP in the repository root.
+      # It is extracted here by GitHub Actions; the user does not extract it manually.
+      - name: Validate and extract app_source.zip
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ ! -f "${GITHUB_WORKSPACE}/app_source.zip" ]]; then
+            echo "ERROR: app_source.zip was not found in the repository root."
+            echo "Upload the ZIP itself to the repository root; do not extract it manually."
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import pathlib
+          import zipfile
+
+          archive_path = pathlib.Path("app_source.zip")
+          project_dir = pathlib.Path("workspace")
+          required = {
+              "settings.gradle.kts",
+              "build.gradle.kts",
+              "app/build.gradle.kts",
+              "app/src/main/AndroidManifest.xml",
+          }
+
+          with zipfile.ZipFile(archive_path) as archive:
+              bad_member = archive.testzip()
+              if bad_member:
+                  raise SystemExit(f"Corrupt ZIP entry: {bad_member}")
+
+              names = [item.filename for item in archive.infolist() if not item.is_dir()]
+              unsafe = []
+              for name in names:
+                  path = pathlib.PurePosixPath(name)
+                  if path.is_absolute() or ".." in path.parts or "\\" in name:
+                      unsafe.append(name)
+              if unsafe:
+                  raise SystemExit("Unsafe ZIP paths: " + ", ".join(unsafe))
+
+              missing = sorted(required.difference(names))
+              if missing:
+                  raise SystemExit(
+                      "The ZIP does not contain the expected project files at its root: "
+                      + ", ".join(missing)
+                  )
+
+              project_dir.mkdir(parents=True, exist_ok=True)
+              archive.extractall(project_dir)
+
+          print("ZIP is valid. Project files extracted into workspace/.")
+          PY
+
+          test -f "workspace/settings.gradle.kts"
+          test -f "workspace/build.gradle.kts"
+          test -f "workspace/app/build.gradle.kts"
+          test -f "workspace/app/src/main/AndroidManifest.xml"
+
+          echo "Project archive validated and extracted successfully."
+          if [[ -f "workspace/gradlew" ]]; then
+            echo "A Gradle Wrapper exists in the archive; this workflow uses the pinned Gradle installation."
+          else
+            echo "No Gradle Wrapper in the archive; this workflow installs Gradle 9.6.1 directly."
+          fi
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -34,66 +99,73 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK tools
-        uses: android-actions/setup-android@v4
+      - name: Set up Android SDK command-line tools
+        uses: android-actions/setup-android@v3
 
-      - name: Set up project-compatible Gradle
+      - name: Install Android SDK 37 and Build Tools 36.0.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --sdk_root="${ANDROID_HOME}" --licenses >/dev/null
+          sdkmanager --sdk_root="${ANDROID_HOME}" --install \
+            "platform-tools" \
+            "platforms;android-37" \
+            "build-tools;36.0.0"
+
+      - name: Set up Gradle 9.6.1
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.6.1'
 
-      - name: Validate and extract the compressed project archive
+      - name: Verify build toolchain
         shell: bash
         run: |
           set -euo pipefail
+          java -version
+          gradle --version
+          sdkmanager --list_installed | grep -E 'platforms;android-37|build-tools;36.0.0|platform-tools' || true
 
-          if [ ! -s app_source.zip ]; then
-            echo "ERROR: app_source.zip is missing or empty at the repository root."
+      - name: Run lint, unit tests, and assemble debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle \
+            --no-daemon \
+            --stacktrace \
+            --console=plain \
+            --max-workers=2 \
+            -p "${GITHUB_WORKSPACE}/workspace" \
+            :app:lintDebug \
+            :app:testDebugUnitTest \
+            :app:assembleDebug
+
+      - name: Verify APK output
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="${GITHUB_WORKSPACE}/workspace/app/build/outputs/apk/debug/app-debug.apk"
+          if [[ ! -s "${APK}" ]]; then
+            echo "ERROR: Build finished without producing a non-empty debug APK."
             exit 1
           fi
-
-          unzip -tq app_source.zip
-          mkdir -p workspace
-          unzip -q app_source.zip -d workspace
-
-          test -s workspace/settings.gradle.kts
-          test -s workspace/build.gradle.kts
-          test -s workspace/app/build.gradle.kts
-
-          grep -Fq 'id("com.android.application") version "9.3.1"' workspace/build.gradle.kts
-          grep -Fq 'id("org.jetbrains.kotlin.plugin.compose") version "2.4.21"' workspace/build.gradle.kts
-          grep -Fq 'id("com.google.devtools.ksp") version "2.3.15"' workspace/build.gradle.kts
-          grep -Fq 'compileSdk = 37' workspace/app/build.gradle.kts
-
-          echo "Archive validated. Project extracted into the temporary workspace."
-
-      - name: Install Android API 37 SDK components
-        shell: bash
-        run: |
-          set -euo pipefail
-          sdkmanager --install \
-            "platforms;android-37.0" \
-            "build-tools;36.0.0" \
-            "platform-tools"
-
-      - name: Build debug APK
-        working-directory: workspace
-        shell: bash
-        run: gradle --no-daemon --stacktrace --max-workers=2 assembleDebug
-
-      - name: Verify generated APK
-        shell: bash
-        run: |
-          set -euo pipefail
-          APK_PATH="workspace/app/build/outputs/apk/debug/app-debug.apk"
-          test -s "$APK_PATH"
-          echo "APK successfully generated: $APK_PATH"
-          sha256sum "$APK_PATH"
+          ls -lh "${APK}"
+          sha256sum "${APK}"
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: agent-kaftan-debug-apk
+          name: Agent-Kaftan-debug-APK
           path: workspace/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Upload build reports when the build fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Agent-Kaftan-build-diagnostics
+          path: |
+            workspace/app/build/reports/**
+            workspace/app/build/outputs/logs/**
+          if-no-files-found: ignore
+          retention-days: 7
