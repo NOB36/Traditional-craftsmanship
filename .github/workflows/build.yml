@@ -163,6 +163,10 @@ jobs:
 
       - name: Set up Android SDK command-line tools
         uses: android-actions/setup-android@v3
+        with:
+          # The legacy "tools" SDK package is no longer published.
+          # setup-android installs command-line tools itself; only platform-tools is needed here.
+          packages: platform-tools
 
       - name: Install Android SDK 37 and Build Tools 36.0.0
         shell: bash
