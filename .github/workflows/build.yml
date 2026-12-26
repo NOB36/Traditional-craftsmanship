@@ -28,16 +28,19 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      # The project is intentionally uploaded as a ZIP in the repository root.
-      # It is extracted here by GitHub Actions; the user does not extract it manually.
+      # Keep the source archive compressed in the repository root.
+      # GitHub Actions validates and extracts it into the temporary workspace.
       - name: Validate and extract app_source.zip
         shell: bash
         run: |
           set -euo pipefail
 
-          if [[ ! -f "${GITHUB_WORKSPACE}/app_source.zip" ]]; then
+          ARCHIVE="${GITHUB_WORKSPACE}/app_source.zip"
+          PROJECT_DIR="${GITHUB_WORKSPACE}/workspace"
+
+          if [[ ! -f "${ARCHIVE}" ]]; then
             echo "ERROR: app_source.zip was not found in the repository root."
-            echo "Upload the ZIP itself to the repository root; do not extract it manually."
+            echo "Upload app_source.zip as a ZIP file; do not extract it manually."
             exit 1
           fi
 
@@ -50,6 +53,7 @@ jobs:
           required = {
               "settings.gradle.kts",
               "build.gradle.kts",
+              "gradle.properties",
               "app/build.gradle.kts",
               "app/src/main/AndroidManifest.xml",
           }
@@ -59,39 +63,97 @@ jobs:
               if bad_member:
                   raise SystemExit(f"Corrupt ZIP entry: {bad_member}")
 
-              names = [item.filename for item in archive.infolist() if not item.is_dir()]
+              files = [item.filename for item in archive.infolist() if not item.is_dir()]
               unsafe = []
-              for name in names:
+              for name in files:
                   path = pathlib.PurePosixPath(name)
                   if path.is_absolute() or ".." in path.parts or "\\" in name:
                       unsafe.append(name)
               if unsafe:
                   raise SystemExit("Unsafe ZIP paths: " + ", ".join(unsafe))
 
-              missing = sorted(required.difference(names))
+              missing = sorted(required.difference(files))
               if missing:
                   raise SystemExit(
-                      "The ZIP does not contain the expected project files at its root: "
+                      "The archive must contain the Android project files at its root; missing: "
                       + ", ".join(missing)
                   )
 
+              # The archive is intentionally laid out with settings.gradle.kts at its root.
               project_dir.mkdir(parents=True, exist_ok=True)
               archive.extractall(project_dir)
 
-          print("ZIP is valid. Project files extracted into workspace/.")
+          print("ZIP validated and extracted into workspace/.")
           PY
 
-          test -f "workspace/settings.gradle.kts"
-          test -f "workspace/build.gradle.kts"
-          test -f "workspace/app/build.gradle.kts"
-          test -f "workspace/app/src/main/AndroidManifest.xml"
+          test -f "${PROJECT_DIR}/settings.gradle.kts"
+          test -f "${PROJECT_DIR}/build.gradle.kts"
+          test -f "${PROJECT_DIR}/app/build.gradle.kts"
+          test -f "${PROJECT_DIR}/app/src/main/AndroidManifest.xml"
 
-          echo "Project archive validated and extracted successfully."
-          if [[ -f "workspace/gradlew" ]]; then
-            echo "A Gradle Wrapper exists in the archive; this workflow uses the pinned Gradle installation."
-          else
-            echo "No Gradle Wrapper in the archive; this workflow installs Gradle 9.6.1 directly."
-          fi
+      - name: Verify project versions and application identifiers
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          root = pathlib.Path("workspace")
+          root_build = (root / "build.gradle.kts").read_text(encoding="utf-8")
+          app_build = (root / "app/build.gradle.kts").read_text(encoding="utf-8")
+          settings = (root / "settings.gradle.kts").read_text(encoding="utf-8")
+          manifest = (root / "app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+
+          def require(pattern, source, label):
+              match = re.search(pattern, source)
+              if not match:
+                  raise SystemExit(f"ERROR: Could not read {label} from the project files.")
+              return match.group(1)
+
+          actual = {
+              "AGP": require(r'id\("com\.android\.application"\)\s+version\s+"([^"]+)"', root_build, "Android Gradle Plugin version"),
+              "Compose compiler plugin": require(r'id\("org\.jetbrains\.kotlin\.plugin\.compose"\)\s+version\s+"([^"]+)"', root_build, "Compose compiler plugin version"),
+              "KSP": require(r'id\("com\.google\.devtools\.ksp"\)\s+version\s+"([^"]+)"', root_build, "KSP version"),
+              "compileSdk": require(r'compileSdk\s*=\s*(\d+)', app_build, "compileSdk"),
+              "namespace": require(r'namespace\s*=\s*"([^"]+)"', app_build, "namespace"),
+              "applicationId": require(r'applicationId\s*=\s*"([^"]+)"', app_build, "applicationId"),
+              "targetSdk": require(r'targetSdk\s*=\s*(\d+)', app_build, "targetSdk"),
+          }
+
+          expected = {
+              "AGP": "9.3.1",
+              "Compose compiler plugin": "2.4.21",
+              "KSP": "2.3.15",
+              "compileSdk": "37",
+              "targetSdk": "37",
+          }
+          errors = []
+          for key, value in expected.items():
+              if actual[key] != value:
+                  errors.append(f"{key}: expected {value}, found {actual[key]}")
+
+          if actual["namespace"] != actual["applicationId"]:
+              errors.append(
+                  f"namespace ({actual['namespace']}) and applicationId ({actual['applicationId']}) differ"
+              )
+          if 'include(":app")' not in settings:
+              errors.append('settings.gradle.kts does not include the expected :app module')
+          if 'android:name=".AgentApp"' not in manifest:
+              errors.append('AndroidManifest.xml does not point to the project AgentApp class')
+
+          print("Detected project build configuration:")
+          for key, value in actual.items():
+              print(f"  {key}: {value}")
+          if errors:
+              print("\nProject/build configuration mismatch:", file=sys.stderr)
+              for error in errors:
+                  print(f"  - {error}", file=sys.stderr)
+              raise SystemExit(1)
+
+          print("Project configuration matches the pinned GitHub Actions toolchain.")
+          PY
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -106,8 +168,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          yes | sdkmanager --sdk_root="${ANDROID_HOME}" --licenses >/dev/null
-          sdkmanager --sdk_root="${ANDROID_HOME}" --install \
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [[ -z "${SDK_ROOT}" ]]; then
+            echo "ERROR: Android SDK path was not exported by setup-android."
+            exit 1
+          fi
+
+          # Avoid a pipefail/SIGPIPE false failure when sdkmanager closes the input
+          # after all licenses have been accepted. The sdkmanager exit code remains authoritative.
+          set +o pipefail
+          yes | sdkmanager --sdk_root="${SDK_ROOT}" --licenses >/dev/null
+          set -o pipefail
+
+          sdkmanager --sdk_root="${SDK_ROOT}" --install \
             "platform-tools" \
             "platforms;android-37" \
             "build-tools;36.0.0"
@@ -123,7 +196,7 @@ jobs:
           set -euo pipefail
           java -version
           gradle --version
-          sdkmanager --list_installed | grep -E 'platforms;android-37|build-tools;36.0.0|platform-tools' || true
+          sdkmanager --list_installed | grep -E 'platforms;android-37|build-tools;36.0.0|platform-tools'
 
       - name: Run lint, unit tests, and assemble debug APK
         shell: bash
